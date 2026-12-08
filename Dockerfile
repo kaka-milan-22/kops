@@ -18,5 +18,5 @@ COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
 RUN uv sync --frozen --no-dev
 
-# Run the stdio MCP server.
-ENTRYPOINT ["uv", "run", "--no-dev", "kops"]
+# Run the installed server directly so startup works on a read-only filesystem.
+ENTRYPOINT ["/app/.venv/bin/kops"]
