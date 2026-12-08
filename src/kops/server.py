@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Annotated
@@ -97,6 +96,39 @@ def _since_to_seconds(s: str) -> int:
 # ---------- subprocess helper ----------
 
 
+class _KubectlError(RuntimeError):
+    def __init__(self, reason: str, message: str):
+        super().__init__(message)
+        self.reason = reason
+
+
+def _kubectl_failure_reason(stderr: str, kind: str) -> str:
+    message = stderr.lower()
+    # Discovery can emit connection errors before reporting an unknown kind.
+    if any(marker in message for marker in (
+        "timed out", "i/o timeout", "context deadline exceeded", "(timeout)",
+        "(servertimeout)", "timeout awaiting response headers",
+    )):
+        return "timeout"
+    if any(marker in message for marker in (
+        "unable to connect to the server", "connection refused", "was refused",
+        "no such host", "tls handshake failure", "x509:",
+        "network is unreachable", "no route to host", "connection reset by peer",
+    )):
+        return "api_unreachable"
+    if "(forbidden)" in message or " is forbidden:" in message:
+        return "forbidden"
+    if "(unauthorized)" in message or "provide credentials" in message:
+        return "unauthorized"
+    if "couldn't get current server api group list" in message:
+        return "kubectl_error"
+    if "the server doesn't have a resource type" in message:
+        return "crd_not_installed" if kind in _INVENTORY_ISTIO_KINDS else "resource_type_unavailable"
+    if "(notfound)" in message:
+        return "not_found"
+    return "kubectl_error"
+
+
 def _run_kubectl(args: list[str], timeout: int = 30) -> str:
     """Run `kubectl <args>`. Never uses shell. Returns stdout, raises on failure."""
     cmd = ["kubectl", *args]
@@ -109,13 +141,36 @@ def _run_kubectl(args: list[str], timeout: int = 30) -> str:
             shell=False,
         )
     except subprocess.TimeoutExpired:
-        raise RuntimeError(f"kubectl timed out after {timeout}s: {' '.join(args[:3])}...")
+        raise _KubectlError("timeout", f"kubectl timed out after {timeout}s: {' '.join(args[:3])}...") from None
     except FileNotFoundError:
-        raise RuntimeError("kubectl not found in PATH")
+        raise _KubectlError("kubectl_unavailable", "kubectl not found in PATH") from None
     if proc.returncode != 0:
         stderr = proc.stderr.strip() or proc.stdout.strip()
-        raise RuntimeError(f"kubectl failed: {stderr}")
+        raise _KubectlError(_kubectl_failure_reason(stderr, args[1]), f"kubectl failed: {stderr}")
     return proc.stdout
+
+
+def _query_lists(queries: dict[str, list[str]], max_workers: int) -> tuple[dict, dict]:
+    payloads = {}
+    statuses = {}
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {kind: executor.submit(_run_kubectl, args) for kind, args in queries.items()}
+        for kind, future in futures.items():
+            try:
+                payload = json.loads(future.result())
+                items = payload.get("items") if isinstance(payload, dict) else None
+                if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+                    raise ValueError("expected a Kubernetes list")
+            except _KubectlError as error:
+                statuses[kind] = error.reason
+            except OSError:
+                statuses[kind] = "kubectl_error"
+            except ValueError:
+                statuses[kind] = "invalid_response"
+            else:
+                payloads[kind] = payload
+                statuses[kind] = "ok" if items else "empty"
+    return payloads, statuses
 
 
 def _ctx_args(context: str | None) -> list[str]:
@@ -668,8 +723,9 @@ def k8s_triage(
 
     Read-only: fans out several `kubectl get` calls only — never mutates the
     cluster, idempotent. Requires read access cluster-wide (or to the given
-    namespace); individual sub-queries that are Forbidden/absent are skipped
-    rather than aborting. Use this as the FIRST tool for broad questions like
+    namespace). Check summary.complete and query_status before interpreting zero
+    counts. An omitted query was outside the requested scope. Use this as the
+    FIRST tool for broad questions like
     "what's wrong with this cluster", "anything broken", or "give me a health
     summary", then dig deeper with k8s_describe / k8s_logs / k8s_events.
 
@@ -683,24 +739,18 @@ def k8s_triage(
     ctx = _ctx_args(context)
     ns_args = ["-n", ns] if ns else ["-A"]
 
-    def fetch(args: list[str]) -> dict:
-        return json.loads(_run_kubectl(args))
-
-    pods_args = ["get", "pod", *ns_args, "-o", "json", *ctx]
-    events_args = ["get", "events", *ns_args, "-o", "json", *ctx]
-    nodes_args = ["get", "node", "-o", "json", *ctx]
-    deploys_args = ["get", "deploy", *ns_args, "-o", "json", *ctx]
-
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        f_pods = ex.submit(fetch, pods_args)
-        f_events = ex.submit(fetch, events_args)
-        f_nodes = ex.submit(fetch, nodes_args) if namespace is None else None
-        f_deploys = ex.submit(fetch, deploys_args)
-
-        pods_payload = f_pods.result()
-        events_payload = f_events.result()
-        nodes_payload = f_nodes.result() if f_nodes else {"items": []}
-        deploys_payload = f_deploys.result()
+    queries = {
+        "pod": ["get", "pod", *ns_args, "-o", "json", *ctx],
+        "events": ["get", "events", *ns_args, "-o", "json", *ctx],
+        "deploy": ["get", "deploy", *ns_args, "-o", "json", *ctx],
+    }
+    if ns is None:
+        queries["node"] = ["get", "node", "-o", "json", *ctx]
+    payloads, query_status = _query_lists(queries, max_workers=4)
+    pods_payload = payloads.get("pod", {})
+    events_payload = payloads.get("events", {})
+    nodes_payload = payloads.get("node", {})
+    deploys_payload = payloads.get("deploy", {})
 
     problem_reasons = {
         "CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull",
@@ -808,6 +858,7 @@ def k8s_triage(
 
     return {
         "summary": {
+            "complete": len(payloads) == len(queries),
             "problem_pods": len(problem_pods),
             "warning_events": len(warning_events),
             "unhealthy_nodes": len(unhealthy_nodes),
@@ -816,6 +867,7 @@ def k8s_triage(
             "scope": f"namespace={ns}" if ns else "cluster-wide",
             "since": since,
         },
+        "query_status": query_status,
         "pods": problem_pods[:50],
         "events": warning_events[:30],
         "nodes": unhealthy_nodes,
@@ -873,7 +925,7 @@ def k8s_inventory(
     ))] = False,
     include_istio: Annotated[bool, Field(description=(
         "Auto-detect and include Istio CRDs (Gateway/VirtualService/"
-        "DestinationRule) when present. Default true; absent CRDs are skipped."
+        "DestinationRule) when present. Default true; absent CRDs are reported in query_status."
     ))] = True,
     context: Annotated[str | None, Field(description=(
         "kubeconfig context name; omit to use the current context."
@@ -884,8 +936,8 @@ def k8s_inventory(
 
     Read-only: fans out many `kubectl get -o json` calls only — never mutates the
     cluster, idempotent. Requires broad read access (or read on the given
-    namespace); kinds that are Forbidden/absent are skipped silently rather than
-    failing the whole call. Pods are excluded from the payload (counts only).
+    namespace). Check summary.complete and query_status before interpreting zero
+    counts. Pods are excluded from the payload (counts only).
 
     Modes:
       - "full" (default): expand each namespaced item to its summarized form
@@ -904,7 +956,8 @@ def k8s_inventory(
     pod counts are surfaced. Use k8s_triage for pod health, k8s_get pod for specifics.
 
     Istio CRDs (Gateway / VirtualService / DestinationRule) are auto-included
-    when present; absent CRDs are silently skipped. Set include_istio=False to skip.
+    when present. Unavailable types are reported in query_status. Set
+    include_istio=False to omit these queries.
 
     Args:
         namespace: Limit scope to a single namespace; omit for cluster-wide.
@@ -926,37 +979,24 @@ def k8s_inventory(
     if include_istio:
         namespaced_kinds.extend(_INVENTORY_ISTIO_KINDS)
 
-    def fetch(args: list[str]) -> dict | None:
-        try:
-            return json.loads(_run_kubectl(args))
-        except RuntimeError as e:
-            # CRD not installed, namespace gone, etc. Return None and skip.
-            print(f"[kops.inventory] skip {' '.join(args[:3])}: {e}", file=sys.stderr)
-            return None
-
-    pods_args = ["get", "pod", *ns_args, "-o", "json", *ctx]
-    namespaces_args = ["get", "namespace", "-o", "json", *ctx]
-    nodes_args = ["get", "node", "-o", "json", *ctx]
-
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        f_namespaces = ex.submit(fetch, namespaces_args)
-        f_nodes = ex.submit(fetch, nodes_args) if ns is None else None
-        f_pods = ex.submit(fetch, pods_args)
-        kind_futures = {
-            kind: ex.submit(fetch, ["get", kind, *ns_args, "-o", "json", *ctx])
-            for kind in namespaced_kinds
-        }
-
-        namespaces_payload = f_namespaces.result() or {"items": []}
-        nodes_payload = (f_nodes.result() if f_nodes else None) or {"items": []}
-        pods_payload = f_pods.result() or {"items": []}
-        kind_payloads = {kind: f.result() for kind, f in kind_futures.items()}
+    queries = {
+        kind: ["get", kind, *ns_args, "-o", "json", *ctx]
+        for kind in ["pod", *namespaced_kinds]
+    }
+    queries["namespace"] = ["get", "namespace", "-o", "json", *ctx]
+    if ns is None:
+        queries["node"] = ["get", "node", "-o", "json", *ctx]
+    payloads, query_status = _query_lists(queries, max_workers=8)
+    namespaces_payload = payloads.get("namespace", {})
+    nodes_payload = payloads.get("node", {})
+    pods_payload = payloads.get("pod", {})
 
     items_by_ns_kind: dict[str, dict[str, list[dict]]] = {}
     counts_by_ns_kind: dict[str, dict[str, int]] = {}
     by_kind_counts: dict[str, int] = {}
     istio_present = False
-    for kind, payload in kind_payloads.items():
+    for kind in namespaced_kinds:
+        payload = payloads.get(kind)
         if payload is None:
             continue
         items = payload.get("items", [])
@@ -982,7 +1022,11 @@ def k8s_inventory(
     nodes_summary = [_summarize_resource(n) for n in nodes_payload.get("items", [])]
 
     namespace_entries: list[dict] = []
-    for ns_item in namespaces_payload.get("items", []):
+    namespace_items = namespaces_payload.get("items", [])
+    if "namespace" not in payloads:
+        observed = (pods_per_ns.keys() | items_by_ns_kind.keys() | counts_by_ns_kind.keys()) - {""}
+        namespace_items = [{"metadata": {"name": name}} for name in observed]
+    for ns_item in namespace_items:
         nm = (ns_item.get("metadata") or {}).get("name")
         if ns and nm != ns:
             continue
@@ -1001,6 +1045,7 @@ def k8s_inventory(
         "summary": {
             "scope": f"namespace={ns}" if ns else "cluster-wide",
             "mode": mode,
+            "complete": len(payloads) == len(queries),
             "namespaces": len(namespace_entries),
             "nodes": len(nodes_summary),
             "pods_total": sum(pods_per_ns.values()),
@@ -1009,6 +1054,7 @@ def k8s_inventory(
             "include_istio": include_istio,
             "include_config_resources": include_config_resources,
         },
+        "query_status": query_status,
         "nodes": nodes_summary,
         "namespaces": namespace_entries,
     }
