@@ -98,6 +98,90 @@ claude mcp add -s user -e KUBECONFIG=/path/to/qa-cluster.yaml \
 
 Tools then surface as `mcp__kops_qa__k8s_triage` etc, fully isolated.
 
+## Register with Codex CLI
+
+After installing kops, run `uv sync --locked` in the checkout. To find the executable path, run `command -v uv`. On Apple Silicon, Homebrew typically installs uv at `/opt/homebrew/bin/uv`. The standalone installer typically uses `$HOME/.local/bin/uv`. Use the actual absolute executable and checkout paths.
+
+Create a dedicated kubeconfig for cluster-free discovery. This command refuses to overwrite an existing file. If the file exists, inspect it or choose a fresh filename and update the server config to match.
+
+```bash
+(
+  umask 077
+  mkdir -p "$HOME/.kube"
+  set -C
+  cat > "$HOME/.kube/kops-offline.yaml" <<'YAML'
+apiVersion: v1
+kind: Config
+clusters: []
+contexts: []
+users: []
+current-context: ""
+YAML
+)
+```
+
+Merge the following into `~/.codex/config.toml` (or `$CODEX_HOME/config.toml` if set). Replace the example paths, and include the directory containing `kubectl` in the server PATH. Run the sync step again after changing the project dependencies. The launch command reuses the synced environment.
+
+```toml
+[mcp_servers.kops_offline]
+command = "/opt/homebrew/bin/uv"
+args = ["--directory", "/Users/REPLACE_ME/src/kops", "run", "--offline", "--no-sync", "kops"]
+startup_timeout_sec = 30
+tool_timeout_sec = 120
+enabled_tools = [
+  "k8s_get",
+  "k8s_describe",
+  "k8s_logs",
+  "k8s_events",
+  "k8s_triage",
+  "k8s_inventory",
+]
+
+[mcp_servers.kops_offline.env]
+KUBECONFIG = "/Users/REPLACE_ME/.kube/kops-offline.yaml"
+PATH = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+```
+
+Alternatively, register the same entry with the CLI. Then edit the generated table to add the allowlist and timeouts shown above.
+
+```bash
+UV_BIN="$(command -v uv)"
+KOPS_DIR="/absolute/path/to/kops"
+codex mcp add kops_offline \
+  --env "KUBECONFIG=$HOME/.kube/kops-offline.yaml" \
+  --env "PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+  -- "$UV_BIN" --directory "$KOPS_DIR" run --offline --no-sync kops
+```
+
+Run `codex mcp list` to check registration. Start a fresh `codex` session and run `/mcp` to inspect the six tools. For API access, use a separate server entry with a dedicated, single-context kubeconfig and least-privilege Kubernetes credentials. The Codex allowlist controls tool exposure. Kubernetes RBAC controls resource access.
+
+### Use Codex over SSH on macOS
+
+Check `command -v codex uv kubectl tmux` in your SSH session and again inside tmux. For zsh, put login-shell PATH setup in `~/.zprofile` and interactive-shell setup in `~/.zshrc` as appropriate. Existing tmux panes keep their environment. Update PATH and restart the Codex process in the pane after changing it.
+
+```bash
+export PATH="/opt/homebrew/bin:$HOME/.local/bin:$PATH"
+tmux new-session -A -s codex-kops
+# Inside tmux
+codex
+```
+
+Detach with `Ctrl-b`, then `d`. Reconnect over SSH and run `tmux attach -t codex-kops`.
+
+### Verify without a cluster
+
+For server discovery, use the earlier [stdio smoke test](#smoke-test-no-cluster-needed) with the dedicated kubeconfig, or use the deterministic test below. With [`kops-offline-check.py`](./kops-offline-check.py) in the checkout, run:
+
+```bash
+uv run --offline --no-sync python kops-offline-check.py discovery
+uv run --offline --no-sync python kops-offline-check.py diagnosis
+uv run --offline --no-sync python kops-offline-check.py forbidden
+```
+
+The test opens a real stdio MCP session with an empty kubeconfig and a temporary PATH containing only a fake `kubectl`. Discovery checks all six tool names and their schemas. The diagnosis fixture reports `ImagePullBackOff` for `demo/broken` and a Warning event containing `manifest unknown`. The Forbidden fixture preserves the pod finding and reports `summary.complete=false` and `query_status.events=forbidden`.
+
+See the [Codex MCP documentation](https://learn.chatgpt.com/docs/extend/mcp?surface=cli).
+
 ## End-to-end smoke (with a kind cluster)
 
 ```bash
