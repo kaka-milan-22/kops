@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.3 — CI and Wheel provenance
+
+GitHub Actions builds one Wheel and verifies its SHA256 before testing it on native Linux AMD64 and ARM64 runners. Both runners check discovery of all six MCP tools and exercise a simulated Forbidden response. They also verify the container with a read-only root filesystem, networking disabled and UID/GID 65532.
+
+CI audits the installed dependencies in the locked test, locked runtime and clean Wheel environments and records CycloneDX SBOMs. Successful pushes to master issue a GitHub artifact attestation for the tested Wheel.
+
 ## v0.1.2 — Security hardening
 
 ### Dependency security
