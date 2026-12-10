@@ -1,0 +1,276 @@
+name: kops security CI
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  schedule:
+    - cron: '23 2 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  UV_VERSION: '0.13.13'
+  PYTHON_VERSION: '3.13.11'
+  PIP_AUDIT_VERSION: '2.10.0'
+  UV_INDEX_URL: https://pypi.org/simple
+  UV_PYTHON_DOWNLOADS: manual
+
+jobs:
+  build:
+    name: Build Wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      sha256: ${{ steps.hash.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1e862dfacbd1d6d858c55d9b792c756523627244 # v7.1.4
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - name: Validate lock and build once
+        run: |
+          uv python install "$PYTHON_VERSION"
+          uv lock --check
+          printf '%s\n' 'uv_build==0.11.7' > "$RUNNER_TEMP/build-constraints.txt"
+          uv build --wheel --python "$PYTHON_VERSION" \
+            --build-constraints "$RUNNER_TEMP/build-constraints.txt" --out-dir wheel
+      - name: Record Wheel digest
+        id: hash
+        run: |
+          wheels=(wheel/*.whl)
+          test "${#wheels[@]}" -eq 1
+          test -f "${wheels[0]}"
+          digest=$(sha256sum "${wheels[0]}")
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kops-wheel
+          path: wheel/*.whl
+          if-no-files-found: error
+          retention-days: 14
+
+  verify:
+    name: Verify ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      ARCH: ${{ matrix.arch }}
+      EXPECTED_WHEEL_SHA: ${{ needs.build.outputs.sha256 }}
+      VIRTUAL_ENV: ''
+      KUBECONFIG: /dev/null
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1e862dfacbd1d6d858c55d9b792c756523627244 # v7.1.4
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: kops-wheel
+          path: wheel
+      - name: Install locked test environment
+        run: |
+          mkdir -p evidence
+          uv python install "$PYTHON_VERSION"
+          uv lock --check
+          uv sync --locked --python "$PYTHON_VERSION"
+          uv pip check --python .venv/bin/python
+      - name: Run pytest with controlled kubectl on PATH
+        run: |
+          trap 'rm -f "$RUNNER_TEMP/kops-pytest-bin/kubectl"' EXIT
+          mkdir -p "$RUNNER_TEMP/kops-pytest-bin"
+          printf '#!/bin/sh\nexit 97\n' > "$RUNNER_TEMP/kops-pytest-bin/kubectl"
+          chmod +x "$RUNNER_TEMP/kops-pytest-bin/kubectl"
+          PATH="$RUNNER_TEMP/kops-pytest-bin:$PATH" .venv/bin/python -m pytest -q
+      - name: Install Wheel in a clean environment
+        run: |
+          wheels=(wheel/*.whl)
+          test "${#wheels[@]}" -eq 1
+          printf '%s  %s\n' "$EXPECTED_WHEEL_SHA" "${wheels[0]}" | sha256sum -c -
+          uv venv --python "$PYTHON_VERSION" "$RUNNER_TEMP/kops-wheel-venv"
+          uv pip install --python "$RUNNER_TEMP/kops-wheel-venv/bin/python" "${wheels[0]}"
+          uv pip check --python "$RUNNER_TEMP/kops-wheel-venv/bin/python"
+      - name: Audit actual dependency versions and record CycloneDX SBOMs
+        run: |
+          cat > "$RUNNER_TEMP/kops-inventory.py" <<'PY'
+          import re
+          from importlib.metadata import distributions
+
+          packages = {}
+          for dist in distributions():
+              name = re.sub(r"[-_.]+", "-", dist.metadata["Name"]).lower()
+              if name in packages:
+                  raise RuntimeError(f"Duplicate distribution: {name}")
+              packages[name] = dist.version
+          print(f"# kops=={packages.pop('kops')}")
+          if not packages:
+              raise RuntimeError("Empty dependency inventory")
+          for name, version in sorted(packages.items()):
+              print(f"{name}=={version}")
+          PY
+
+          .venv/bin/python -I "$RUNNER_TEMP/kops-inventory.py" > evidence/locked-test.txt
+          uv sync --locked --no-dev --python "$PYTHON_VERSION"
+          uv pip check --python .venv/bin/python
+          .venv/bin/python -I "$RUNNER_TEMP/kops-inventory.py" > evidence/locked-runtime.txt
+          "$RUNNER_TEMP/kops-wheel-venv/bin/python" -I \
+            "$RUNNER_TEMP/kops-inventory.py" > evidence/wheel.txt
+          {
+            printf 'commit=%s\narchitecture=%s\nwheel_sha256=%s\n' \
+              "$GITHUB_SHA" "$ARCH" "$EXPECTED_WHEEL_SHA"
+            sha256sum uv.lock
+            date -u '+observed_at=%Y-%m-%dT%H:%M:%SZ'
+          } > evidence/scope.txt
+          diff_status=0
+          diff -u evidence/locked-runtime.txt evidence/wheel.txt > evidence/dependency-diff.txt || diff_status=$?
+          test "$diff_status" -le 1
+
+          audit_status=0
+          for scope in locked-test locked-runtime wheel; do
+            uvx --python "$PYTHON_VERSION" --from "pip-audit==$PIP_AUDIT_VERSION" \
+              pip-audit --strict --no-deps --disable-pip --vulnerability-service osv \
+              --format cyclonedx-json --output "evidence/$scope.cdx.json" \
+              -r "evidence/$scope.txt" || audit_status=1
+            test -s "evidence/$scope.cdx.json" || audit_status=1
+          done
+          exit "$audit_status"
+      - name: Check Wheel discovery and simulated Forbidden
+        run: |
+          cat > "$RUNNER_TEMP/kops-mcp-smoke.py" <<'PY'
+          import asyncio
+          import json
+          import os
+          import sys
+          from importlib.metadata import version
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+
+          from mcp import ClientSession, StdioServerParameters
+          from mcp.client.stdio import stdio_client
+
+          EXPECTED_TOOLS = {
+              "k8s_get", "k8s_describe", "k8s_logs", "k8s_events", "k8s_triage", "k8s_inventory",
+          }
+
+
+          async def probe(command, args, env, check_forbidden):
+              params = StdioServerParameters(command=command, args=args, env=env)
+              async with asyncio.timeout(45):
+                  async with stdio_client(params) as (reader, writer):
+                      async with ClientSession(reader, writer) as session:
+                          initialized = await session.initialize()
+                          assert initialized.serverInfo.name == "kops", initialized
+                          assert initialized.serverInfo.version == version("kops"), initialized
+                          listed = await session.list_tools()
+                          assert len(listed.tools) == 6 and not listed.nextCursor, listed
+                          assert {tool.name for tool in listed.tools} == EXPECTED_TOOLS, listed
+                          if check_forbidden:
+                              result = await session.call_tool("k8s_triage", {"namespace": "ci"})
+                              assert not result.isError, result
+                              data = result.structuredContent
+                              if data is None:
+                                  data = json.loads(result.content[0].text)
+                              assert data["query_status"] == {
+                                  "pod": "forbidden", "events": "empty", "deploy": "empty",
+                              }, data
+                              assert data["summary"]["complete"] is False, data
+                              assert data["summary"]["problem_pods"] is None, data
+                              assert data["summary"]["warning_events"] == 0, data
+                              assert data["summary"]["stale_deployments"] == 0, data
+              print("kops MCP smoke passed")
+
+
+          if sys.argv[1] == "wheel":
+              with TemporaryDirectory() as directory:
+                  fixture = Path(directory, "kubectl")
+                  fixture.write_text(
+                      "#!/bin/sh\n"
+                      'test "$#" -eq 6 && test "$1" = get && test "$3" = -n '
+                      '&& test "$4" = ci && test "$5" = -o && test "$6" = json || exit 97\n'
+                      'case "$2" in\n'
+                      "  pod) echo 'Error from server (Forbidden): pods is forbidden: fixture' >&2; exit 1 ;;\n"
+                      """  events|deploy) echo '{"items":[]}' ;;\n"""
+                      "  *) exit 98 ;;\n"
+                      "esac\n",
+                      encoding="utf-8",
+                  )
+                  fixture.chmod(0o700)
+                  command = str(Path(sys.executable).with_name("kops"))
+                  asyncio.run(probe(command, [], {
+                      "PATH": directory, "HOME": directory, "KUBECONFIG": os.devnull,
+                  }, True))
+          else:
+              asyncio.run(probe(sys.argv[2], sys.argv[3:], None, False))
+          PY
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/kops-wheel-venv/bin/python" -I kops-mcp-smoke.py wheel
+      - name: Build and verify read-only container
+        run: |
+          image="kops-ci:$ARCH"
+          container="kops-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          docker build --platform "linux/$ARCH" --tag "$image" .
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
+          test "$(docker image inspect --format '{{.Config.User}}' "$image")" = '65532:65532'
+          docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{.Config.User}}' \
+            "$image" > evidence/container.txt
+          "$RUNNER_TEMP/kops-wheel-venv/bin/python" -I "$RUNNER_TEMP/kops-mcp-smoke.py" \
+            container "$(command -v docker)" run --rm -i --name "$container" \
+            --platform "linux/$ARCH" --pull never --read-only --network none --cap-drop ALL \
+            --security-opt no-new-privileges --env KUBECONFIG=/dev/null "$image"
+      - name: Upload verification evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kops-evidence-${{ matrix.arch }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 14
+
+  attest:
+    name: Attest verified Wheel
+    if: github.repository == 'kaka-milan-22/kops' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: [build, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      EXPECTED_WHEEL_SHA: ${{ needs.build.outputs.sha256 }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: kops-wheel
+          path: wheel
+      - name: Verify the tested Wheel digest
+        run: |
+          wheels=(wheel/*.whl)
+          test "${#wheels[@]}" -eq 1
+          printf '%s  %s\n' "$EXPECTED_WHEEL_SHA" "${wheels[0]}" | sha256sum -c -
+      - uses: actions/attest@59d89421af93a897026c735860bf21b6eb4f7b26 # v4.1.0
+        with:
+          subject-path: wheel/*.whl
