@@ -110,7 +110,7 @@ async def check(mode):
                     if mode == "forbidden":
                         assert summary["complete"] is False, data
                         assert data["query_status"]["events"] == "forbidden", data
-                        assert summary["warning_events"] == 0, data
+                        assert summary["warning_events"] is None, data
                     else:
                         assert summary["complete"] is True, data
                         assert summary["warning_events"] == 1, data

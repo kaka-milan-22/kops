@@ -18,17 +18,16 @@ class PartialQueriesTest(unittest.TestCase):
     def setUp(self):
         self.responses = {}
         self.default = listed()
-        runner = patch.object(server.subprocess, "run", side_effect=self.run_kubectl)
+        runner = patch.object(server, "_capture", side_effect=self.run_kubectl)
         self.runner = runner.start()
         self.addCleanup(runner.stop)
 
-    def run_kubectl(self, argv, *, capture_output, text, timeout, shell):
+    def run_kubectl(self, argv, timeout):
         self.assertEqual(argv[:2], ["kubectl", "get"])
-        self.assertFalse(shell)
         response = self.responses.get(argv[2], self.default)
         if response is None:
             raise subprocess.TimeoutExpired(argv, timeout)
-        return subprocess.CompletedProcess(argv, *response)
+        return response
 
     def test_triage_preserves_findings_after_other_queries_fail(self):
         self.responses.update({
@@ -113,6 +112,8 @@ class PartialQueriesTest(unittest.TestCase):
         self.assertFalse(result["summary"]["complete"])
         self.assertEqual(set(result["query_status"].values()), {"api_unreachable"})
         self.assertEqual(result["summary"]["by_kind_counts"], {})
+        for field in ("pods_total", "namespaces", "nodes", "istio_present"):
+            self.assertIsNone(result["summary"][field])
         self.assertEqual(result["namespaces"], [])
 
     def test_scoped_empty_inventory_is_complete(self):

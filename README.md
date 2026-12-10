@@ -22,7 +22,7 @@ Read-only `kubectl` helper exposed to Claude Code via MCP. Six tools, all strict
 Two aggregator tools (`k8s_triage`, `k8s_inventory`) compress common multi-step queries into single round-trips:
 
 - `k8s_triage` — "what's broken?" → 4 concurrent kubectl calls, returns problem pods + warning events + unhealthy nodes + stale deployments
-- `k8s_inventory` — "show me everything" → 14+ concurrent kubectl calls, returns cluster-wide snapshot grouped by namespace. Replaces ~50 individual `k8s_get` calls (~6× faster end-to-end for cluster docs).
+- `k8s_inventory` — "show me everything" → 14+ kubectl queries using up to eight workers, returns cluster-wide snapshot grouped by namespace. Replaces ~50 individual `k8s_get` calls (~6× faster end-to-end for cluster docs).
 
 ## Install
 
@@ -220,16 +220,16 @@ Where `resources` is the **sum across all main containers** of `requests` and `l
 {
   "summary": {
     "scope": "cluster-wide" | "namespace=<name>",
-    "namespaces": int, "nodes": int, "pods_total": int,
+    "namespaces": int | None, "nodes": int | None, "pods_total": int | None,
     "by_kind_counts": {"deployments": N, "services": N, ...},
-    "istio_present": bool,
+    "istio_present": bool | None,
     "include_istio": bool,
   },
   "nodes": [<summarized node>, ...],         # cluster-scoped only
   "namespaces": [
     {
       "name": "...", "age": "...", "labels": {...},
-      "pods": int,                            # count only (full pod list not included)
+      "pods": int | None,                            # count only (full pod list not included)
       "deployments": [<summarized>, ...],
       "statefulsets": [...], "daemonsets": [...],
       "services": [...], "ingresses": [...], "hpa": [...],
@@ -249,9 +249,17 @@ Pods are not included as a list (potentially huge). Use `k8s_triage` for pod hea
 ## Safety
 
 - **Mutation defense**: verb is hardcoded inside each tool function. User input only fills argument values, never the verb. There is no path to `delete` / `apply` / `patch` / `scale` / `exec` from any input.
-- **Injection defense**: `subprocess.run([...], shell=False)` everywhere. Names/namespaces/containers validated against `^[a-zA-Z0-9._-]{1,253}$`. Selectors validated against a K8s label-selector character set.
-- **Resource limits**: `kubectl` invoked with 30s timeout. Log `tail` clamped to 1000 lines. Output size capped (30KB describe, 50KB logs).
+- **Argument validation**: kubectl receives an argv array. Positional names reject leading hyphens and all fields use full-string validation.
+- **Resource limits**: each kubectl command has a 30-second deadline and a combined 4 MiB stdout/stderr budget. Eight subprocess slots and two aggregate-query slots are shared across requests. A saturated call reports `busy`. Logs return up to 1,000 lines and 50,000 characters, and describe returns up to 30,000 characters, plus a truncation notice.
+- **Partial results**: inspect `query_status` and `summary.complete`. A failed or unqueried source has a null summary count. A successful query with zero matching resources has a count of zero.
+- **Disclosure boundary**: kubectl errors expose a reason code. Describe uses a metadata summary for ConfigMaps, Secrets and unrecognized kinds. Pod logs, event messages, labels and workload descriptions may contain application-supplied sensitive text. Grant access to these tools and their kubeconfig accordingly.
 - **Context isolation**: default uses `kubectl config current-context`. The optional `context` argument can override but cannot inject a `KUBECONFIG` path. For full isolation across clusters, register a separate MCP server entry with its own `KUBECONFIG` env var.
+
+### Container runtime
+
+Registry introspection works with the default UID/GID 65532 and a read-only root filesystem. For cluster access, supply a Linux kubectl binary matching the image architecture and mount one dedicated kubeconfig read-only at a path readable by that UID. Set `KUBECONFIG` to the mounted path. The default server starts over stdio.
+
+See the [dependency advisory verification](docs/dependency-audit.md) for affected ranges and fixes.
 
 ## Extending
 
@@ -263,4 +271,4 @@ Add another tool by writing a new `@mcp.tool()` function in `src/kops/server.py`
 - Reuse `_summarize_resource` for output shaping if your tool returns resources.
 - Type hints on the function signature become the JSON-RPC input schema automatically (FastMCP handles this).
 
-For aggregator tools (`triage` / `inventory` style), follow the pattern: build a list of `kubectl get -A -o json` arg vectors, fan out via `ThreadPoolExecutor(max_workers=8)`, post-process and group locally. CRD detection is graceful — wrap the per-kind `kubectl` call in a `try/except RuntimeError` and skip absent kinds silently.
+Aggregate tools use the shared query pool and preserve per-kind failure reasons in `query_status`.

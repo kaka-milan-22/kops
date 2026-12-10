@@ -10,10 +10,15 @@ so there is no path to mutation even with malicious input.
 from __future__ import annotations
 
 import json
+import os
 import re
+import selectors
+import signal
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from threading import BoundedSemaphore
+from time import monotonic
 from typing import Annotated
 
 from mcp.server.fastmcp import FastMCP
@@ -24,9 +29,9 @@ mcp = FastMCP("kops")
 
 # ---------- validation ----------
 
-NAME_RE = re.compile(r"^[a-zA-Z0-9._-]{1,253}$")
+NAME_RE = re.compile(r"^[a-zA-Z0-9._][a-zA-Z0-9._-]{0,252}$")
 SELECTOR_RE = re.compile(r"^[a-zA-Z0-9._=,!\-/() ]{1,512}$")
-SINCE_RE = re.compile(r"^\d+[smhd]$")
+SINCE_RE = re.compile(r"^[0-9]{1,10}[smhd]$")
 KIND_FALLBACK_RE = re.compile(r"^[a-z][a-z0-9.-]{0,62}$")
 
 ALLOWED_KINDS = {
@@ -60,30 +65,30 @@ def _validate_kind(kind: str) -> str:
     k = kind.lower().strip()
     if k in ALLOWED_KINDS:
         return k
-    if KIND_FALLBACK_RE.match(k):
+    if KIND_FALLBACK_RE.fullmatch(k):
         return k
-    raise ValueError(f"invalid kind: {kind!r}")
+    raise ValueError(f"invalid kind")
 
 
 def _validate_name(name: str | None, field: str = "name") -> str | None:
     if name is None or name == "":
         return None
-    if not NAME_RE.match(name):
-        raise ValueError(f"invalid {field}: {name!r}")
+    if not NAME_RE.fullmatch(name):
+        raise ValueError(f"invalid {field}")
     return name
 
 
 def _validate_selector(selector: str | None) -> str | None:
     if selector is None or selector == "":
         return None
-    if not SELECTOR_RE.match(selector):
-        raise ValueError(f"invalid selector: {selector!r}")
+    if not SELECTOR_RE.fullmatch(selector):
+        raise ValueError(f"invalid selector")
     return selector
 
 
 def _validate_since(since: str) -> str:
-    if not SINCE_RE.match(since):
-        raise ValueError(f"invalid since: {since!r} (expected like '30m', '1h', '7d')")
+    if not SINCE_RE.fullmatch(since):
+        raise ValueError(f"invalid since (expected like '30m', '1h', '7d')")
     return since
 
 
@@ -129,47 +134,96 @@ def _kubectl_failure_reason(stderr: str, kind: str) -> str:
     return "kubectl_error"
 
 
+# Shared across direct tool calls and aggregate queries.
+_PROCESS_SLOTS = BoundedSemaphore(8)
+_AGGREGATE_SLOTS = BoundedSemaphore(2)
+_QUERY_POOL = ThreadPoolExecutor(max_workers=8)
+_MAX_CAPTURE = 4 * 1024 * 1024
+
+
+def _capture(cmd: list[str], timeout: int) -> tuple[int, str, str]:
+    deadline = monotonic() + timeout
+    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, start_new_session=True) as proc:
+        stdout, stderr = bytearray(), bytearray()
+        try:
+            with selectors.DefaultSelector() as streams:
+                streams.register(proc.stdout, selectors.EVENT_READ, stdout)
+                streams.register(proc.stderr, selectors.EVENT_READ, stderr)
+                while streams.get_map():
+                    remaining = deadline - monotonic()
+                    if remaining <= 0 or not (events := streams.select(remaining)):
+                        raise subprocess.TimeoutExpired(cmd, timeout)
+                    for key, _ in events:
+                        chunk = os.read(key.fd, 65536)
+                        if not chunk:
+                            streams.unregister(key.fd)
+                            continue
+                        if len(stdout) + len(stderr) + len(chunk) > _MAX_CAPTURE:
+                            raise _KubectlError("output_limit", "kubectl output exceeded 4 MiB")
+                        key.data.extend(chunk)
+            code = proc.wait(timeout=max(0, deadline - monotonic()))
+        finally:
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+    return code, stdout.decode(errors="replace"), stderr.decode(errors="replace")
+
+
 def _run_kubectl(args: list[str], timeout: int = 30) -> str:
-    """Run `kubectl <args>`. Never uses shell. Returns stdout, raises on failure."""
-    cmd = ["kubectl", *args]
+    if not _PROCESS_SLOTS.acquire(blocking=False):
+        raise _KubectlError("busy", "kubectl concurrency limit reached")
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            shell=False,
-        )
+        code, stdout, stderr = _capture(["kubectl", *args], timeout)
     except subprocess.TimeoutExpired:
-        raise _KubectlError("timeout", f"kubectl timed out after {timeout}s: {' '.join(args[:3])}...") from None
+        raise _KubectlError("timeout", f"kubectl timed out after {timeout}s") from None
     except FileNotFoundError:
         raise _KubectlError("kubectl_unavailable", "kubectl not found in PATH") from None
-    if proc.returncode != 0:
-        stderr = proc.stderr.strip() or proc.stdout.strip()
-        raise _KubectlError(_kubectl_failure_reason(stderr, args[1]), f"kubectl failed: {stderr}")
-    return proc.stdout
+    except OSError:
+        raise _KubectlError("kubectl_error", "kubectl execution failed") from None
+    finally:
+        _PROCESS_SLOTS.release()
+    if code:
+        reason = _kubectl_failure_reason(stderr, args[1])
+        raise _KubectlError(reason, f"kubectl failed ({reason})")
+    return stdout
 
 
-def _query_lists(queries: dict[str, list[str]], max_workers: int) -> tuple[dict, dict]:
+def _query_lists(queries: dict[str, list[str]]) -> tuple[dict, dict]:
+    if not _AGGREGATE_SLOTS.acquire(blocking=False):
+        return {}, dict.fromkeys(queries, "busy")
+    try:
+        return _collect_lists(queries)
+    finally:
+        _AGGREGATE_SLOTS.release()
+
+
+def _list_items(payload: dict) -> list[dict]:
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        raise ValueError("expected a Kubernetes list")
+    return items
+
+
+def _collect_lists(queries: dict[str, list[str]]) -> tuple[dict, dict]:
     payloads = {}
     statuses = {}
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {kind: executor.submit(_run_kubectl, args) for kind, args in queries.items()}
-        for kind, future in futures.items():
-            try:
-                payload = json.loads(future.result())
-                items = payload.get("items") if isinstance(payload, dict) else None
-                if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
-                    raise ValueError("expected a Kubernetes list")
-            except _KubectlError as error:
-                statuses[kind] = error.reason
-            except OSError:
-                statuses[kind] = "kubectl_error"
-            except ValueError:
-                statuses[kind] = "invalid_response"
-            else:
-                payloads[kind] = payload
-                statuses[kind] = "ok" if items else "empty"
+    futures = {kind: _QUERY_POOL.submit(_run_kubectl, args) for kind, args in queries.items()}
+    for kind, future in futures.items():
+        try:
+            payload = json.loads(future.result())
+            items = _list_items(payload)
+        except _KubectlError as error:
+            statuses[kind] = error.reason
+        except OSError:
+            statuses[kind] = "kubectl_error"
+        except ValueError:
+            statuses[kind] = "invalid_response"
+        else:
+            payloads[kind] = payload
+            statuses[kind] = "ok" if items else "empty"
     return payloads, statuses
 
 
@@ -441,11 +495,11 @@ def k8s_get(
     ))],
     namespace: Annotated[str | None, Field(description=(
         "Target namespace. Omit to scan ALL namespaces (adds -A). "
-        "Must match ^[a-zA-Z0-9._-]{1,253}$."
+        "Must match ^[a-zA-Z0-9._][a-zA-Z0-9._-]{0,252}$."
     ))] = None,
     name: Annotated[str | None, Field(description=(
         "Exact resource name to fetch one item. Omit to list many. "
-        "Must match ^[a-zA-Z0-9._-]{1,253}$. No partial/glob matching."
+        "Must match ^[a-zA-Z0-9._][a-zA-Z0-9._-]{0,252}$. No partial/glob matching."
     ))] = None,
     selector: Annotated[str | None, Field(description=(
         'K8s label selector, comma-separated, e.g. "app=foo,env=prod" or '
@@ -493,8 +547,8 @@ def k8s_get(
 
     out = _run_kubectl(args)
     payload = json.loads(out)
-    if isinstance(payload, dict) and payload.get("kind", "").endswith("List"):
-        items = payload.get("items", [])
+    if nm is None or payload.get("kind", "").endswith("List"):
+        items = _list_items(payload)
     else:
         items = [payload]
     return [_summarize_resource(it) for it in items]
@@ -508,23 +562,21 @@ def k8s_describe(
     ))],
     name: Annotated[str, Field(description=(
         "Exact resource name. Required, no glob/partial matching. "
-        "Must match ^[a-zA-Z0-9._-]{1,253}$."
+        "Must match ^[a-zA-Z0-9._][a-zA-Z0-9._-]{0,252}$."
     ))],
     namespace: Annotated[str | None, Field(description=(
         "Target namespace. Omit for cluster-scoped kinds (e.g. node) or to use "
-        "the default namespace. Must match ^[a-zA-Z0-9._-]{1,253}$."
+        "the default namespace. Must match ^[a-zA-Z0-9._][a-zA-Z0-9._-]{0,252}$."
     ))] = None,
     context: Annotated[str | None, Field(description=(
         "kubeconfig context name; omit to use the current context."
     ))] = None,
 ) -> str:
-    """Describe a single K8s resource (text output from `kubectl describe`).
+    """Describe a single K8s resource, returning up to 30,000 characters.
 
-    Read-only: runs `kubectl describe` only — never mutates the cluster,
-    idempotent. Requires read access to the resource; raises on kubectl failure
-    (e.g. NotFound, Forbidden). Returns human-readable TEXT (not JSON), truncated
-    to ~30 KB. Use when k8s_get isn't enough — describe shows events, conditions,
-    container details, volume mounts, image pull state, etc.
+    ConfigMaps, Secrets and unrecognized kinds use a summarized kubectl get.
+    Other supported kinds use kubectl describe for conditions, events and
+    container details. Both operations require read access and raise on failure.
 
     Args:
         kind: Resource kind.
@@ -538,6 +590,11 @@ def k8s_describe(
         raise ValueError("name is required")
     ns = _validate_name(namespace, "namespace")
 
+    # Raw describe can include ConfigMap data, service-account tokens and
+    # arbitrary fields for dynamically discovered resource kinds.
+    if k in {"cm", "configmap", "configmaps", "secret", "secrets"} or k not in ALLOWED_KINDS:
+        return _truncate(json.dumps(k8s_get(k, ns, nm, context=context)), 30000)
+
     args = ["describe", k, nm]
     if ns:
         args += ["-n", ns]
@@ -550,7 +607,7 @@ def k8s_describe(
 @mcp.tool()
 def k8s_logs(
     pod: Annotated[str, Field(description=(
-        "Pod name (required, exact match, ^[a-zA-Z0-9._-]{1,253}$)."
+        "Pod name (required, exact match, ^[a-zA-Z0-9._][a-zA-Z0-9._-]{0,252}$)."
     ))],
     namespace: Annotated[str | None, Field(description=(
         "Target namespace; omit to use the default namespace."
@@ -671,7 +728,7 @@ def k8s_events(
 
     out = _run_kubectl(args)
     payload = json.loads(out)
-    items = payload.get("items", [])
+    items = _list_items(payload)
 
     cutoff_s = _since_to_seconds(since)
     now = datetime.now(timezone.utc)
@@ -746,7 +803,7 @@ def k8s_triage(
     }
     if ns is None:
         queries["node"] = ["get", "node", "-o", "json", *ctx]
-    payloads, query_status = _query_lists(queries, max_workers=4)
+    payloads, query_status = _query_lists(queries)
     pods_payload = payloads.get("pod", {})
     events_payload = payloads.get("events", {})
     nodes_payload = payloads.get("node", {})
@@ -859,10 +916,10 @@ def k8s_triage(
     return {
         "summary": {
             "complete": len(payloads) == len(queries),
-            "problem_pods": len(problem_pods),
-            "warning_events": len(warning_events),
-            "unhealthy_nodes": len(unhealthy_nodes),
-            "stale_deployments": len(stale_deploys),
+            "problem_pods": len(problem_pods) if "pod" in payloads else None,
+            "warning_events": len(warning_events) if "events" in payloads else None,
+            "unhealthy_nodes": len(unhealthy_nodes) if "node" in payloads else None,
+            "stale_deployments": len(stale_deploys) if "deploy" in payloads else None,
             "truncated": truncated,
             "scope": f"namespace={ns}" if ns else "cluster-wide",
             "since": since,
@@ -986,7 +1043,7 @@ def k8s_inventory(
     queries["namespace"] = ["get", "namespace", "-o", "json", *ctx]
     if ns is None:
         queries["node"] = ["get", "node", "-o", "json", *ctx]
-    payloads, query_status = _query_lists(queries, max_workers=8)
+    payloads, query_status = _query_lists(queries)
     namespaces_payload = payloads.get("namespace", {})
     nodes_payload = payloads.get("node", {})
     pods_payload = payloads.get("pod", {})
@@ -1031,7 +1088,7 @@ def k8s_inventory(
         if ns and nm != ns:
             continue
         entry = _summarize_resource(ns_item)
-        entry["pods"] = pods_per_ns.get(nm, 0)
+        entry["pods"] = pods_per_ns.get(nm, 0) if "pod" in payloads else None
         if mode == "overview":
             entry["by_kind_counts"] = counts_by_ns_kind.get(nm, {})
         else:
@@ -1046,11 +1103,13 @@ def k8s_inventory(
             "scope": f"namespace={ns}" if ns else "cluster-wide",
             "mode": mode,
             "complete": len(payloads) == len(queries),
-            "namespaces": len(namespace_entries),
-            "nodes": len(nodes_summary),
-            "pods_total": sum(pods_per_ns.values()),
+            "namespaces": len(namespace_entries) if "namespace" in payloads else None,
+            "nodes": len(nodes_summary) if "node" in payloads else None,
+            "pods_total": sum(pods_per_ns.values()) if "pod" in payloads else None,
             "by_kind_counts": by_kind_counts,
-            "istio_present": istio_present,
+            "istio_present": istio_present if istio_present or all(
+                query_status.get(k) in {"ok", "empty", "crd_not_installed"} for k in _INVENTORY_ISTIO_KINDS
+            ) else None,
             "include_istio": include_istio,
             "include_config_resources": include_config_resources,
         },
