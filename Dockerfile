@@ -14,7 +14,7 @@ WORKDIR /app
 
 # Install dependencies against the locked set first (better layer caching),
 # then the project itself.
-COPY pyproject.toml uv.lock README.md ./
+COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY src ./src
 RUN uv sync --frozen --no-dev
 

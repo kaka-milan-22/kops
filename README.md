@@ -24,14 +24,22 @@ Two aggregator tools (`k8s_triage`, `k8s_inventory`) compress common multi-step 
 - `k8s_triage` — "what's broken?" → 4 concurrent kubectl calls, returns problem pods + warning events + unhealthy nodes + stale deployments
 - `k8s_inventory` — "show me everything" → 14+ kubectl queries using up to eight workers, returns cluster-wide snapshot grouped by namespace. Replaces ~50 individual `k8s_get` calls (~6× faster end-to-end for cluster docs).
 
-## Install
+## Install v0.1.2
+
+Install the public wheel on Python 3.13:
+
+```bash
+uv tool install --python 3.13 https://github.com/kaka-milan-22/kops/releases/download/v0.1.2/kops-0.1.2-py3-none-any.whl
+```
+
+For a reproducible environment using the release lockfile, use the tagged checkout below. See [v0.1.2 behavior changes](CHANGELOG.md).
 
 Requires [`uv`](https://docs.astral.sh/uv/) and `kubectl` in your `PATH`.
 
 ```bash
-git clone https://github.com/kaka-milan-22/kops.git
+git clone --branch v0.1.2 --depth 1 https://github.com/kaka-milan-22/kops.git
 cd kops
-uv sync
+uv sync --locked
 ```
 
 > The commands below use `/path/to/kops` for the absolute path of this clone —
@@ -60,8 +68,8 @@ For interactive debugging, skip the raw stdio dance and use the official tools �
 # Option A: MCP Inspector (browser UI)
 npx @modelcontextprotocol/inspector uv --directory /path/to/kops run kops
 
-# Option B: mcp dev (bundled with the mcp[cli] extra already in deps)
-uv run mcp dev src/kops/server.py
+# Option B: temporarily add the optional SDK CLI for local debugging
+uv run --with 'mcp[cli]==1.30.0' mcp dev src/kops/server.py
 ```
 
 Open the URL each prints, click a tool, exercise its parameters.
@@ -69,7 +77,7 @@ Open the URL each prints, click a tool, exercise its parameters.
 ## Register with Claude Code
 
 ```bash
-claude mcp add -s user kops -- uv --directory /path/to/kops run kops
+claude mcp add -s user kops -- uv --directory /path/to/kops run --locked kops
 ```
 
 Or manually in `~/.claude.json` under `mcpServers`:
@@ -79,7 +87,7 @@ Or manually in `~/.claude.json` under `mcpServers`:
   "mcpServers": {
     "kops": {
       "command": "uv",
-      "args": ["--directory", "/path/to/kops", "run", "kops"]
+      "args": ["--directory", "/path/to/kops", "run", "--locked", "kops"]
     }
   }
 }
@@ -120,7 +128,7 @@ YAML
 )
 ```
 
-Merge the following into `~/.codex/config.toml` (or `$CODEX_HOME/config.toml` if set). Replace the example paths, and include the directory containing `kubectl` in the server PATH. Run the sync step again after changing the project dependencies. The launch command reuses the synced environment.
+Use the synced v0.1.2 checkout for the server directory. Merge the following into `~/.codex/config.toml` (or `$CODEX_HOME/config.toml` if set). Replace the example paths, and include the directory containing `kubectl` in the server PATH. Run the sync step again after changing the project dependencies. The launch command reuses the synced environment.
 
 ```toml
 [mcp_servers.kops_offline]
@@ -257,7 +265,16 @@ Pods are not included as a list (potentially huge). Use `k8s_triage` for pod hea
 
 ### Container runtime
 
+Build from the v0.1.2 checkout and start the stdio server for registry discovery:
+
+```bash
+docker build -t kops:0.1.2 .
+docker run --rm -i --read-only --network=none kops:0.1.2
+```
+
 Registry introspection works with the default UID/GID 65532 and a read-only root filesystem. For cluster access, supply a Linux kubectl binary matching the image architecture and mount one dedicated kubeconfig read-only at a path readable by that UID. Set `KUBECONFIG` to the mounted path. The default server starts over stdio.
+
+Use least-privilege Kubernetes RBAC for every KUBECONFIG. Read-only access can disclose sensitive application data in workload logs. The six tools support diagnosis and cannot detect every Kubernetes security issue.
 
 See the [dependency advisory verification](docs/dependency-audit.md) for affected ranges and fixes.
 

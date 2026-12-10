@@ -1,8 +1,10 @@
 [project]
 name = "kops"
-version = "0.1.1"
+version = "0.1.2"
 description = "Read-only kubectl exposed to Claude Code as an MCP server — structured JSON, hardcoded safe verbs, one-shot triage & inventory."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "kaka-milan-22", email = "kakazhang10@gmail.com" }
 ]
@@ -21,3 +23,6 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = ["pytest>=9"]
+
+[tool.uv.build-backend]
+source-include = ["uv.lock", "CHANGELOG.md", "docs/dependency-audit.md"]

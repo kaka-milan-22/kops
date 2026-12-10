@@ -17,6 +17,7 @@ import signal
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from importlib.metadata import version
 from threading import BoundedSemaphore
 from time import monotonic
 from typing import Annotated
@@ -25,6 +26,8 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
 mcp = FastMCP("kops")
+# FastMCP 1.x exposes the initialize version on its underlying MCP server.
+mcp._mcp_server.version = version("kops")
 
 
 # ---------- validation ----------
